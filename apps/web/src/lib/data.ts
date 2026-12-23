@@ -1,19 +1,20 @@
 import { connection } from "next/server";
-import { clientFromEnv, loadCatalog, rwaUnderlyingProfile, searchCatalog, type RwaUnderlyingProfile, type Stock } from "@firstshare/core";
+import {
+  clientFromEnv,
+  createCatalogCache,
+  loadCatalog,
+  rwaUnderlyingProfile,
+  searchCatalog,
+  type RwaUnderlyingProfile,
+  type Stock,
+} from "@firstshare/core";
+import { redis } from "./kv";
 
-const TTL_MS = 5 * 60_000;
-let cached: { at: number; stocks: Promise<Stock[]> } | null = null;
+const cachedCatalog = createCatalogCache({ load: () => loadCatalog(clientFromEnv()), store: redis });
 
 export async function getCatalog(): Promise<Stock[]> {
   await connection();
-  if (!cached || Date.now() - cached.at > TTL_MS) {
-    const stocks = loadCatalog(clientFromEnv());
-    cached = { at: Date.now(), stocks };
-    stocks.catch(() => {
-      if (cached?.stocks === stocks) cached = null;
-    });
-  }
-  return cached.stocks;
+  return cachedCatalog();
 }
 
 export async function getStock(ticker: string): Promise<Stock | undefined> {
@@ -40,7 +41,12 @@ export async function getProfiles(stock: Stock): Promise<Map<string, RwaUnderlyi
     stock.tokens.map(async (t) => {
       let hit = profiles.get(t.address);
       if (!hit || Date.now() - hit.at > PROFILE_TTL_MS) {
-        hit = { at: Date.now(), value: rwaUnderlyingProfile(client, t.address).catch(() => null) };
+        const value = rwaUnderlyingProfile(client, t.address).catch(() => {
+          // A refused call is tried again on the next visit instead of hiding the company for an hour.
+          profiles.delete(t.address);
+          return null;
+        });
+        hit = { at: Date.now(), value };
         profiles.set(t.address, hit);
       }
       return [t.address, await hit.value] as const;
